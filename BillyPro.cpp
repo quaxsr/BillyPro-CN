@@ -1,4 +1,4 @@
-// BillyPro.cpp  -  Win32 + BASS audio player  v0.9
+﻿// BillyPro.cpp  -  Win32 + BASS audio player  v0.9
 // Compile:
 //   cl BillyPro.cpp /W3 /O2 /link bass.lib User32.lib Gdi32.lib
 //          Comctl32.lib Shell32.lib Ole32.lib Winmm.lib Uxtheme.lib
@@ -1836,6 +1836,7 @@ static void LoadBppPlaylist(const wchar_t* path)
             SendMessage(hListBox, LB_ADDSTRING, 0, (LPARAM)t.display);
     }
     g_currentIndex = -1;
+    RebuildShuffleOrder();   // [Fix-中1] 列表已整体替换:旧乱序索引失效,必须重建(否则随机模式切歌错乱/索引越界)
     RefreshListboxStars();
     UpdateStatusBar();
     UpdateWindowTitle();
@@ -1944,6 +1945,7 @@ static void LibShowTracks(const std::vector<std::wstring>& paths)
     }
     g_currentIndex = -1;
     g_browserActive = false;
+    RebuildShuffleOrder();   // [Fix-中1] 列表已整体替换:旧乱序索引失效,必须重建
     // Try to find the currently playing track in this list and select it
     if (currentStream && g_libSavedIndex >= 0 && g_libSavedIndex < (int)g_libSavedPlaylist.size()) {
         const wchar_t* playingPath = g_libSavedPlaylist[g_libSavedIndex].path;
@@ -5898,13 +5900,9 @@ static LRESULT CALLBACK DiscogsWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             cw - 78, y, 70, 26, hwnd, (HMENU)ID_DCG_CLOSE, hInst, NULL);
         SendMessage(hClo, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
 
-        // Auto-parse filename into fields
-        if (g_hwndInfoParent) {
-            wchar_t fn[MAX_PATH] = {};
-            // Get path from Audio Info static (the path edit control)
-            // Use the static s_filePath stored in InfoWndProc
-            GetWindowText(g_hwndInfoParent, fn, MAX_PATH); // window title has filename
-        }
+        // (auto-parse removed [Fix-低2]: OpenDiscogsDialog already fills artist/title
+        //  from the real file path via ParseFilename — this block read the parent
+        //  window TITLE instead of the path and its result was never used)
         break;
     }
     case WM_COMMAND:
@@ -9827,6 +9825,14 @@ void HandleDrop(HDROP hd)
         else if (IsM3U(p))
             LoadM3UFromPath(p, true);  // always append M3U contents on drop
         else if (_wcsicmp(wcsrchr(p, L'.') ? wcsrchr(p, L'.') : L"", L".bpp") == 0) {
+            // [Fix-中1b] .bpp 拖放会整体替换列表:先退出资料库视图状态(收藏/播放列表),
+            // 否则 g_libActivePlaylist/g_favActive 残留会让"返回原列表"与菜单勾选错乱
+            g_libActivePlaylist = -1;
+            g_favActive = false;
+            if (g_hwnd) {
+                HMENU hmLib = GetMenu(g_hwnd);
+                if (hmLib) CheckMenuItem(hmLib, IDM_LIB_FAVORITES, MF_BYCOMMAND | MF_UNCHECKED);
+            }
             LoadBppPlaylist(p);
             DragFinish(hd);
             UpdateStatusBar();
@@ -10038,6 +10044,23 @@ static void MenuInitOwnerDraw(HMENU hm)
     }
 }
 
+// [Fix-低3] Free the wchar_t* strings MenuInitOwnerDraw allocated (recursive over submenus)
+static void MenuFreeOwnerDrawStrings(HMENU hm)
+{
+    int n = GetMenuItemCount(hm);
+    for (int i = 0; i < n; i++) {
+        MENUITEMINFO mii = { sizeof(mii), MIIM_FTYPE | MIIM_SUBMENU | MIIM_DATA };
+        if (!GetMenuItemInfo(hm, i, TRUE, &mii)) continue;
+        if (mii.hSubMenu) MenuFreeOwnerDrawStrings(mii.hSubMenu);
+        if ((mii.fType & MFT_OWNERDRAW) && mii.dwItemData) {
+            delete[] (wchar_t*)mii.dwItemData;
+            mii.fMask = MIIM_DATA;
+            mii.dwItemData = 0;
+            SetMenuItemInfo(hm, i, TRUE, &mii);
+        }
+    }
+}
+
 // ============================================================
 //  Main window procedure
 // ============================================================
@@ -10110,6 +10133,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         SetWindowLongPtr(hStopBtn, GWLP_WNDPROC, (LONG_PTR)BtnHotProc);
         SetWindowLongPtr(hShuffleBtn, GWLP_WNDPROC, (LONG_PTR)BtnHotProc);
         SetWindowLongPtr(hRepeatBtn, GWLP_WNDPROC, (LONG_PTR)BtnHotProc);
+        SetWindowLongPtr(hMediaBtn,     GWLP_WNDPROC, (LONG_PTR)BtnHotProc);   // [Fix-低1] 资料库按钮同样子类化,hover 高亮才生效
         SetWindowLongPtr(hBackBtn,      GWLP_WNDPROC, (LONG_PTR)BtnHotProc);
 
         hStatus = CreateWindowEx(0, STATUSCLASSNAME, NULL,
@@ -11291,6 +11315,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         break;
 
     case WM_DESTROY:
+        MenuFreeOwnerDrawStrings(GetMenu(hwnd));   // [Fix-低3] 释放 owner-draw 菜单项文本,防一次性泄漏
         SaveSession();  // save playlist/track/position before stopping audio
         ClearThumbCache();
         if (g_thumbPlaceholder) { DeleteObject(g_thumbPlaceholder); g_thumbPlaceholder = NULL; }
