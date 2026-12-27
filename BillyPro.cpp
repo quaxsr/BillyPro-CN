@@ -1405,6 +1405,7 @@ static bool MicOutNameMatches(const char* nameA)
     return MicOutContainsI(w, L"CABLE Input") || MicOutContainsI(w, L"Virtual Cable") ||
            MicOutContainsI(w, L"VB-Audio");
 }
+static int MicOutFindDevice();   // fwd: 定义在下方（关键字匹配 VB-CABLE）
 static bool MicOutDevReady()
 {
     return MicOutFindDevice() > 0;   // VB-CABLE 是否存在（提示/状态用）
