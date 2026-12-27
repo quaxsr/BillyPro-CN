@@ -399,7 +399,6 @@ struct FlacDecoder {
     int      pcmLen;
     int      pcmPos;
     int      pcmCap;
-    volatile FLAC__uint64 seekTarget;
     FLAC__uint64 samplesOut;
     wchar_t  encoder[128];  // encoder tag from VORBIS_COMMENT
 };
@@ -409,7 +408,6 @@ static FlacDecoder*  g_lastFlacDec  = nullptr;
 static double        g_flacDuration = 0;
 static int           g_flacSampleRate = 0;
 static FLAC__uint64  g_flacSamplesOut = 0;
-static void FlacSeek(double sec);
 static double FlacGetPosition();
 static bool IsFlacFile(const wchar_t* path);
 static bool IsFavorite(const wchar_t* path);
@@ -2529,6 +2527,12 @@ static DWORD CALLBACK GaplessProc(HSTREAM handle, void* buffer, DWORD length, vo
         total += got;
 
         if (total < length) {
+            // [新-低2] GetData 返回后、触碰 g_decNext/写 g_decOldToFree 前复查 halt：
+            // StopAudio 可能已在本轮进行中释放这些句柄
+            if (g_gaplessHalt) {
+                memset(buf + total, 0, length - total);
+                return length;
+            }
             // Current decode stream exhausted — check if next track format matches
             // Don't free here (we're on the mixing thread) — defer to UI thread
             HSTREAM oldDec = g_decStream;
@@ -2617,7 +2621,6 @@ void SeekToSeconds(double sec, bool userSeek)
         BASS_ChannelLock(currentStream, TRUE);
         g_flacDec->pcmLen = 0;
         g_flacDec->pcmPos = 0;
-        g_flacDec->seekTarget = (FLAC__uint64)-1; // clear any pending async seek
         FLAC__stream_decoder_seek_absolute(g_flacDec->dec, target);
         g_flacDec->samplesOut = target;
         g_flacSamplesOut = target;
@@ -2745,7 +2748,6 @@ struct DcaDecoder {
     uint8_t*         frameBuf;
     size_t           frameBufCap;
     bool             eof;
-    int64_t          seekTarget;     // seek target in PCM frames (-1 = none)
     int64_t          pcmFramesOut;   // total PCM frames output
 };
 
@@ -2923,12 +2925,6 @@ static DWORD CALLBACK DcaStreamProc(HSTREAM handle, void* buffer, DWORD length, 
     DWORD wanted = length / sizeof(float);
     DWORD written = 0;
 
-    // Handle pending seek
-    if (d->seekTarget >= 0) {
-        DcaSeek((double)d->seekTarget / d->sampleRate);
-        d->seekTarget = -1;
-    }
-
     while (written < wanted && !d->eof) {
         if (d->pcmPos < d->pcmLen) {
             DWORD avail = (DWORD)(d->pcmLen - d->pcmPos);
@@ -2988,7 +2984,6 @@ static HSTREAM CreateDtsStream(const wchar_t* path)
     d->pcmLen = 0;
     d->pcmPos = 0;
     d->eof = false;
-    d->seekTarget = -1;
     d->pcmFramesOut = 0;
     d->samplesPerFrame = 0;
     d->avgFrameBytes = 0;
@@ -3112,16 +3107,6 @@ static DWORD CALLBACK FlacStreamProc(HSTREAM handle, void* buffer, DWORD length,
     FlacDecoder* d = (FlacDecoder*)user;
     if (!d || !d->dec) return BASS_STREAMPROC_END;
 
-    // Handle pending seek
-    if (d->seekTarget != (FLAC__uint64)-1) {
-        FLAC__uint64 target = d->seekTarget;
-        d->seekTarget = (FLAC__uint64)-1;
-        d->pcmLen = 0;
-        d->pcmPos = 0;
-        FLAC__stream_decoder_seek_absolute(d->dec, target);
-        d->samplesOut = target;
-    }
-
     BYTE* buf = (BYTE*)buffer;
     DWORD total = 0;
 
@@ -3166,7 +3151,6 @@ static HSTREAM CreateFlacStream(const wchar_t* path)
 {
     FlacDecoder* d = new FlacDecoder();
     memset(d, 0, sizeof(*d));
-    d->seekTarget = (FLAC__uint64)-1;
     d->pcmCap = 65536;
     d->pcmBuf = (float*)malloc(d->pcmCap * sizeof(float));
 
@@ -3208,16 +3192,6 @@ static HSTREAM CreateFlacStream(const wchar_t* path)
 
     g_lastFlacDec = d;
     return h;
-}
-
-static void FlacSeek(double sec)
-{
-    if (!g_flacDec || !g_flacDec->dec || g_flacSampleRate <= 0) return;
-    FLAC__uint64 target = (FLAC__uint64)(sec * g_flacSampleRate);
-    if (target >= g_flacDec->totalSamples) target = g_flacDec->totalSamples > 0 ? g_flacDec->totalSamples - 1 : 0;
-    // Set pending seek — FlacStreamProc will execute it on the mixing thread
-    g_flacDec->seekTarget = target;
-    g_flacSamplesOut = target;
 }
 
 static double FlacGetPosition()
@@ -11242,6 +11216,12 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
                     UpdateVolume();
                     MicOutMaybeAttachTap();
                     MicOutArmDevFailSync();   // [中-2] mode 0: rebuilt master — re-arm the device-fail watch
+                    // [新-中1] 老母流此前自然 END 时已触发 BASS_SYNC_END 并补发一条
+                    // WM_PLAYNEXT(0)（StopAudio 的排干在这个分支不生效）：不排干的话，
+                    // 刚重建的新曲会被这条陈旧消息立刻 PlayNext 跳过。
+                    MSG msgDrain2 = {};
+                    while (PeekMessageW(&msgDrain2, g_hwnd, WM_PLAYNEXT, WM_PLAYNEXT, PM_REMOVE)) { }
+                    if (g_decOldToFree) { BASS_StreamFree(g_decOldToFree); g_decOldToFree = 0; }   // [新-中1] 及时回收 mismatch 转换遗留的旧解码流
                     if (BASS_ChannelPlay(currentStream, FALSE))
                         InterlockedExchange(&g_gaplessHalt, 0);   // rebuilt master live — re-enable GaplessProc
                     else
