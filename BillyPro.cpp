@@ -8312,16 +8312,18 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
             {
                 HWND hHint = CreateWindow(L"STATIC",
-                    L"用法：在下方勾选要接收声音的输出设备（打勾可多选，含 VB 线和物理扬声器）。\r\n"
-                    L"游戏或语音软件里，把使用的麦克风设为 CABLE Output（VB-Audio Virtual Cable）。\r\n"
-                    L"并在系统中对物理麦克风开启“监听”，监听目标选 CABLE Input（VB-Audio Virtual Cable）。\r\n"
-                    L"未检测到虚拟声卡时，请到 vb-audio.com/Cable 免费下载安装 VB-CABLE。",
-                    WS_CHILD | WS_VISIBLE | SS_LEFT, 10, 224, w - 20, 76, p, (HMENU)IDC_STATIC, hInst, NULL);
+                    L"用法：勾选下方要接收声音的输出设备（可多选），\r\n"
+                    L"含 VB 线和物理扬声器；语音软件里把麦克风设为\r\n"
+                    L"CABLE Output（VB-Audio Virtual Cable），\r\n"
+                    L"并对物理麦克风开启“监听”，监听目标选\r\n"
+                    L"CABLE Input（VB-Audio Virtual Cable）。\r\n"
+                    L"未检测到虚拟声卡？vb-audio.com/Cable 免费下载。",
+                    WS_CHILD | WS_VISIBLE | SS_LEFT, 10, 218, w - 20, 100, p, (HMENU)IDC_STATIC, hInst, NULL);
                 SendMessage(hHint, WM_SETFONT, (WPARAM)s_optHintFont, TRUE);
             }
-            lbl(p, 10, 308, w - 20, 16, L"接收声音的输出设备（打勾多选）：");
+            lbl(p, 10, 324, w - 20, 16, L"接收声音的输出设备（打勾多选）：");
             {
-                int micY = 330;
+                int micY = 344;
                 int micCount = 0;
                 for (int d = 1; BASS_GetDeviceInfo(d, &di) && micCount < 6; d++) {
                     if (!(di.flags & BASS_DEVICE_ENABLED)) continue;
@@ -8349,7 +8351,7 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 } else
                     swprintf_s(mstat, L"⚠ 未检测到虚拟声卡（VB-CABLE）");
                 HWND hMicStat = CreateWindow(L"STATIC", mstat, WS_CHILD|WS_VISIBLE|SS_LEFT,
-                    10, 452, w - 20, 18, p, (HMENU)ID_OPT_MICOUT_STATUS, hInst, NULL);
+                    10, 466, w - 20, 18, p, (HMENU)ID_OPT_MICOUT_STATUS, hInst, NULL);
                 SendMessage(hMicStat, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
             }
         }
@@ -10213,6 +10215,11 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         ApplyTheme();  // re-apply after LoadSettings so dark mode is applied on startup
         ApplyStoredOutDevice();   // 切到已保存的主输出设备（必须在麦克风模块解析之前）
         DragAcceptFiles(hwnd, TRUE);
+        // [UAC] 提权后接收低完整性进程（资源管理器/第二实例）的拖放与单实例消息：
+        // requireAdministrator 下 UIPI 会静默拦截 WM_DROPFILES/WM_COPYDATA，
+        // 表现为“拖不进歌”和双击文件无法唤起已运行实例，必须显式放行
+        ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, NULL);
+        ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, NULL);
         LayoutControls(hwnd);
         UpdateVolume();
         UpdateStatusBar();
