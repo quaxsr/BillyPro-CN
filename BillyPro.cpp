@@ -11465,7 +11465,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
         wchar_t exePath[MAX_PATH];
         GetModuleFileName(NULL, exePath, MAX_PATH);
         SHELLEXECUTEINFO sei = { sizeof(sei) };
+        sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_DDEWAIT;   // 同步等提权实例拉起
         sei.lpVerb = L"runas";
+        sei.lpParameters = (cmdLine && *cmdLine) ? cmdLine : NULL;   // [UAC] 转发命令行(双击文件的路径),否则提权后的新实例拿不到文件
         sei.lpFile = exePath;
         sei.hwnd = NULL;
         sei.nShow = SW_NORMAL;
