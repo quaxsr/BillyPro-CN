@@ -1365,18 +1365,20 @@ static void OpenHotkeyBindDialog(const wchar_t* path, int fnIdx)
 //        stream living on the cable device (no extra thread)
 // ============================================================
 static bool    g_micOutEnabled = false;          // [MicOut] Enabled
-static int     g_micOutMode = 1;                 // [MicOut] Mode (0 = only, 1 = both)
-static wchar_t g_micOutDeviceName[256] = L"";    // [MicOut] Device (matched by name)
-static int     g_micOutDev = -1;                 // resolved BASS device index (session only)
-static HSTREAM g_micTapStream = NULL;            // push stream on the cable device
-static HDSP    g_micTapDsp = NULL;               // tap DSP on currentStream
-static DWORD   g_micTapLimit = 0;                // max queued bytes (drift guard)
+// 多扬声器传输：勾选的输出设备名列表（| 分隔持久化于 [MicOut] Targets，与主输出 [Output] Device 互不影响）
+static std::vector<std::wstring> g_micTargets;
+static int     g_micOutDev = -1;                 // cable 设备索引（提示/状态用，session only）
+// 每个镜像目标设备的推流 tap（母流驻留设备本身不需要 tap）
+struct MicOutTap { int dev; HSTREAM stream; DWORD fails; DWORD limit; };
+static std::vector<MicOutTap> g_micTaps;
+static HDSP    g_micTapDsp = NULL;               // tap DSP on currentStream（单个，喂所有 tap）
 static DWORD   g_micTapLastFlush = 0;            // seek-flush coalescing
-static int     g_micTapFails = 0;                // consecutive push failures
+// 由本模块 BASS_Init 的设备索引（释放时成对 BASS_Free；母流驻留的设备除外）
+static std::vector<int> g_micInitedDevs;
 static bool    g_micOutMissingShown = false;     // one-time guidance popups
 static bool    g_micOutHintShown = false;
 static bool    g_micOutDevFailShown = false;     // [中-2] one-time cable-failure notice
-static CRITICAL_SECTION g_micTapCs;              // guards g_micTapStream (mix thread vs UI)
+static CRITICAL_SECTION g_micTapCs;              // guards g_micTaps/g_micTapDsp (mix thread vs UI)
 static struct MicTapCsInit { MicTapCsInit() { InitializeCriticalSection(&g_micTapCs); } ~MicTapCsInit() { DeleteCriticalSection(&g_micTapCs); } } g_micTapCsInit;
 
 #define MICOUT_WM_TAPLOST   (WM_APP + 96)   // cable device died during playback
@@ -1405,24 +1407,24 @@ static bool MicOutNameMatches(const char* nameA)
 }
 static bool MicOutDevReady()
 {
-    if (g_micOutDev <= 0) return false;
-    BASS_DEVICEINFO di = {};
-    if (!BASS_GetDeviceInfo(g_micOutDev, &di) || !(di.flags & BASS_DEVICE_ENABLED)) return false;
-    return (di.flags & BASS_DEVICE_INIT) != 0;
+    return MicOutFindDevice() > 0;   // VB-CABLE 是否存在（提示/状态用）
 }
-// Find the cable device: stored name first, then the generic keywords. -1 = none.
+// 按显示名找启用中的输出设备；找不到返回 -1
+static int MicOutFindDeviceByName(const wchar_t* name)
+{
+    if (!name || !name[0]) return -1;
+    for (int d = 1;; d++) {
+        BASS_DEVICEINFO di = {};
+        if (!BASS_GetDeviceInfo(d, &di)) break;
+        if (!(di.flags & BASS_DEVICE_ENABLED)) continue;
+        wchar_t w[256];
+        if (MultiByteToWideChar(CP_ACP, 0, di.name, -1, w, 256) && _wcsicmp(w, name) == 0) return d;
+    }
+    return -1;
+}
+// Find the cable device by generic keywords. -1 = none.
 static int MicOutFindDevice()
 {
-    if (g_micOutDeviceName[0]) {
-        for (int d = 1;; d++) {
-            BASS_DEVICEINFO di = {};
-            if (!BASS_GetDeviceInfo(d, &di)) break;
-            if (!(di.flags & BASS_DEVICE_ENABLED)) continue;
-            wchar_t w[256];
-            if (MultiByteToWideChar(CP_ACP, 0, di.name, -1, w, 256) && _wcsicmp(w, g_micOutDeviceName) == 0)
-                return d;
-        }
-    }
     for (int d = 1;; d++) {
         BASS_DEVICEINFO di = {};
         if (!BASS_GetDeviceInfo(d, &di)) break;
@@ -1430,35 +1432,39 @@ static int MicOutFindDevice()
     }
     return -1;
 }
-static bool MicOutEnsureDevice()
+static bool MicOutIsInitedByUs(int idx)
 {
-    if (!g_micOutEnabled) return false;
-    if (MicOutDevReady()) return true;
-    int idx = MicOutFindDevice();
-    if (idx <= 0) { g_micOutDev = -1; return false; }
-    g_micOutDev = idx;
+    for (int d : g_micInitedDevs) if (d == idx) return true;
+    return false;
+}
+// 确保设备已初始化；本模块发起的 BASS_Init 记入 g_micInitedDevs，释放时成对 BASS_Free
+static bool MicOutEnsureDeviceByIndex(int idx)
+{
+    if (idx <= 0) return false;
     BASS_DEVICEINFO di = {};
-    BASS_GetDeviceInfo(idx, &di);
-    // [中-1] 设备可能刚消失却残留 BASS_DEVICE_INIT:槽位必须仍 ENABLED 才继续挂载,
-    // 死设备不得被 INIT 标志当成“就绪”短路。
-    if (!(di.flags & BASS_DEVICE_ENABLED)) { g_micOutDev = -1; return false; }
-    int prevCtx = BASS_GetDevice();   // BASS_Init 会切换当前设备上下文，完成后必须切回主输出
-    if (!(di.flags & BASS_DEVICE_INIT) && !BASS_Init(idx, 48000, 0, NULL, NULL)) {
-        BASS_SetDevice(prevCtx);
-        g_micOutDev = -1;
-        return false;
-    }
+    // [中-1] 槽位必须仍 ENABLED，死设备不得被 INIT 标志当成“就绪”短路
+    if (!BASS_GetDeviceInfo(idx, &di) || !(di.flags & BASS_DEVICE_ENABLED)) return false;
+    if (di.flags & BASS_DEVICE_INIT) return true;
+    int prevCtx = BASS_GetDevice();   // BASS_Init 会切换当前设备上下文，完成后必须切回
+    if (!BASS_Init(idx, 48000, 0, NULL, NULL)) { BASS_SetDevice(prevCtx); return false; }
     BASS_SetDevice(prevCtx);
+    g_micInitedDevs.push_back(idx);
     return true;
 }
+// 释放本模块 init 过的所有设备；母流仍驻留的设备除外（BASS_Free 会连流一起释放）
 static void MicOutReleaseDevice()
 {
-    if (g_micOutDev <= 0) return;
-    int prevCtx = BASS_GetDevice();   // 记住主设备，释放声卡后切回
-    BASS_DEVICEINFO di = {};
-    bool inited = BASS_GetDeviceInfo(g_micOutDev, &di) && (di.flags & BASS_DEVICE_INIT);
-    bool isSpeaker = ((DWORD)g_micOutDev == (DWORD)prevCtx);
-    if (inited && !isSpeaker) { BASS_SetDevice(g_micOutDev); BASS_Free(); }
+    int prevCtx = BASS_GetDevice();
+    DWORD masterDev = currentStream ? BASS_ChannelGetDevice(currentStream) : 0;
+    for (int idx : g_micInitedDevs) {
+        if (masterDev && (DWORD)idx == masterDev) continue;
+        BASS_DEVICEINFO di = {};
+        if (BASS_GetDeviceInfo(idx, &di) && (di.flags & BASS_DEVICE_INIT)) {
+            BASS_SetDevice(idx);
+            BASS_Free();
+        }
+    }
+    g_micInitedDevs.clear();
     if (prevCtx > 0) BASS_SetDevice(prevCtx);
     g_micOutDev = -1;
 }
@@ -1469,52 +1475,60 @@ static void MicOutHintOnce()
         PostMessage(g_hwnd, MICOUT_WM_STARTHINT, 0, 0);
     }
 }
-// "Only" mode: switch the device context to the cable before creating the
-// master stream. Returns the previous context (feed to MicOutRouteEnd),
-// or -1 when routing is off / unavailable (caller falls back to speaker).
+// 母流驻留规则：主输出设备在勾选列表内 → 返回 -1（留在主输出）；
+// 否则把设备上下文切到第一个勾选设备（例如只勾了 VB 线 = 仅虚拟声卡出声）。
+// Returns the previous context (feed to MicOutRouteEnd), or -1 when no reroute.
 static int MicOutRouteBegin()
 {
-    if (!g_micOutEnabled || g_micOutMode != 0) return -1;
+    if (!g_micOutEnabled || g_micTargets.empty()) return -1;
+    wchar_t mainName[256] = L"";
+    BASS_DEVICEINFO di = {};
+    if (BASS_GetDeviceInfo(BASS_GetDevice(), &di) && di.name)
+        MultiByteToWideChar(CP_ACP, 0, di.name, -1, mainName, 256);
+    for (auto& t : g_micTargets)
+        if (mainName[0] && _wcsicmp(t.c_str(), mainName) == 0) return -1;
+    int idx = MicOutFindDeviceByName(g_micTargets[0].c_str());
+    if (idx <= 0 || !MicOutEnsureDeviceByIndex(idx)) { MicOutHintOnce(); return -1; }
     int prev = BASS_GetDevice();
-    if (!MicOutEnsureDevice()) { MicOutHintOnce(); return -1; }
-    BASS_SetDevice(g_micOutDev);
+    BASS_SetDevice(idx);
     return prev;
 }
 static void MicOutRouteEnd(int prev)
 {
     if (prev >= 0) BASS_SetDevice(prev);
 }
-// [中-2] mode-0 master lives on the cable device with no tap to notice its
-// death — arm a BASS_SYNC_DEV_FAIL sync so the failure is reported instead of
+// [中-2] 母流被重定向到本模块 init 的设备上时没有 tap 能察觉设备死亡 —
+// arm a BASS_SYNC_DEV_FAIL sync so the failure is reported instead of
 // the stream dying silently while the UI timer keeps polling.
 static void CALLBACK MicOutDevFailSync(HSYNC, DWORD, DWORD, void*)
 {
     if (g_hwnd) PostMessage(g_hwnd, MICOUT_WM_DEVFAIL, 0, 0);
 }
-// Arm only when the master is really hosted on the cable device; mode 0 falls
-// back to the speaker when the cable is unavailable (MicOutRouteBegin -> -1).
+// Arm only when the master is hosted on a device this module initialized
+// (rerouted); a speaker-hosted master is covered by the speaker itself.
 static void MicOutArmDevFailSync()
 {
     if (!g_micOutEnabled || !currentStream || !g_hwnd) return;
     DWORD chDev = BASS_ChannelGetDevice(currentStream);
-    if (g_micOutDev <= 0 || chDev != (DWORD)g_micOutDev) return;
+    if (!MicOutIsInitedByUs((int)chDev)) return;
     BASS_ChannelSetSync(currentStream, BASS_SYNC_DEV_FAIL, 0, MicOutDevFailSync, g_hwnd);
 }
 // Tap DSP (priority 0 = runs after the FX chain at 1..10, before output volume)
+// 把母流 PCM 同时推入所有镜像 tap（每 tap 独立计数漂移与失败）
 static void CALLBACK MicTapDSP(HDSP, DWORD, void* buffer, DWORD length, void*)
 {
     EnterCriticalSection(&g_micTapCs);
-    HSTREAM s = g_micTapStream;
-    if (s) {
-        DWORD avail = BASS_ChannelGetData(s, NULL, BASS_DATA_AVAILABLE);
+    for (auto& t : g_micTaps) {
+        if (!t.stream) continue;
+        DWORD avail = BASS_ChannelGetData(t.stream, NULL, BASS_DATA_AVAILABLE);
         if (avail == (DWORD)-1) {
-            if (++g_micTapFails == 40 && g_hwnd) PostMessage(g_hwnd, MICOUT_WM_TAPLOST, 0, 0);
-        } else if (avail > g_micTapLimit) {
-            g_micTapFails = 0;   // cable clock slower than speaker: drop to bound latency
-        } else if (BASS_StreamPutData(s, buffer, length) == (DWORD)-1) {
-            if (++g_micTapFails == 40 && g_hwnd) PostMessage(g_hwnd, MICOUT_WM_TAPLOST, 0, 0);
+            if (++t.fails == 40 && g_hwnd) PostMessage(g_hwnd, MICOUT_WM_TAPLOST, 0, 0);
+        } else if (avail > t.limit) {
+            t.fails = 0;   // 该设备时钟更慢：丢弃以约束延迟
+        } else if (BASS_StreamPutData(t.stream, buffer, length) == (DWORD)-1) {
+            if (++t.fails == 40 && g_hwnd) PostMessage(g_hwnd, MICOUT_WM_TAPLOST, 0, 0);
         } else {
-            g_micTapFails = 0;
+            t.fails = 0;
         }
     }
     LeaveCriticalSection(&g_micTapCs);
@@ -1522,62 +1536,73 @@ static void CALLBACK MicTapDSP(HDSP, DWORD, void* buffer, DWORD length, void*)
 static void MicOutStopTap()
 {
     EnterCriticalSection(&g_micTapCs);
-    HDSP dsp = g_micTapDsp;                      // [L-1] g_micTapDsp 读写入临界区
+    HDSP dsp = g_micTapDsp;                      // [L-1] 句柄读写入临界区
     g_micTapDsp = NULL;
-    HSTREAM s = g_micTapStream;
-    g_micTapStream = NULL;
+    std::vector<HSTREAM> streams;
+    for (auto& t : g_micTaps) if (t.stream) streams.push_back(t.stream);
+    g_micTaps.clear();
     LeaveCriticalSection(&g_micTapCs);
     if (dsp && currentStream) BASS_ChannelRemoveDSP(currentStream, dsp);
-    if (s) BASS_StreamFree(s);
-    g_micTapFails = 0;
+    for (HSTREAM s : streams) BASS_StreamFree(s);   // BASS 调用留在临界区外（防互等死锁）
 }
-// "Both" mode: mirror the master stream into a push stream on the cable device
+// 把母流镜像到除母流驻留设备外的所有勾选设备（每设备一条 PUSH 流）
 static void MicOutMaybeAttachTap()
 {
-    if (!g_micOutEnabled || g_micOutMode != 1 || !currentStream) return;
+    if (!g_micOutEnabled || g_micTargets.empty() || !currentStream) return;
     MicOutStopTap();
-    if (!MicOutEnsureDevice()) { MicOutHintOnce(); return; }
     BASS_CHANNELINFO ci = {};
     if (!BASS_ChannelGetInfo(currentStream, &ci)) return;
+    DWORD masterDev = BASS_ChannelGetDevice(currentStream);
     DWORD flags = ci.flags & (DWORD)~(BASS_STREAM_DECODE | BASS_STREAM_AUTOFREE |
         BASS_SAMPLE_8BITS | BASS_STREAM_RESTRATE | BASS_STREAM_BLOCK | BASS_STREAM_STATUS);
-    int prev = BASS_GetDevice();
-    BASS_SetDevice(g_micOutDev);
-    HSTREAM s = BASS_StreamCreate(ci.freq, ci.chans, flags, STREAMPROC_PUSH, NULL);
-    BASS_SetDevice(prev);
-    if (!s) return;
-    EnterCriticalSection(&g_micTapCs);
-    g_micTapStream = s;
-    g_micTapLimit  = max(0x8000, (DWORD)ci.freq * ci.chans * 4);   // ~1s of float audio
-    LeaveCriticalSection(&g_micTapCs);
-    g_micTapFails = 0;
+    bool any = false;
+    for (auto& name : g_micTargets) {
+        int idx = MicOutFindDeviceByName(name.c_str());
+        if (idx <= 0 || (DWORD)idx == masterDev) continue;
+        if (!MicOutEnsureDeviceByIndex(idx)) continue;
+        int prev = BASS_GetDevice();
+        BASS_SetDevice(idx);
+        HSTREAM s = BASS_StreamCreate(ci.freq, ci.chans, flags, STREAMPROC_PUSH, NULL);
+        BASS_SetDevice(prev);
+        if (!s) continue;
+        BASS_ChannelSetAttribute(s, BASS_ATTRIB_VOL, currentVolume);
+        BASS_ChannelPlay(s, FALSE);
+        EnterCriticalSection(&g_micTapCs);
+        DWORD limit = max(0x8000, (DWORD)ci.freq * ci.chans * 4);   // ~1s of float audio
+        g_micTaps.push_back({ idx, s, 0, limit });
+        LeaveCriticalSection(&g_micTapCs);
+        any = true;
+    }
+    if (!any) return;
     // [L-1] 句柄写入入临界区;BASS_ChannelSetDSP 本身留在 CS 外——持锁调 BASS 会与音频线程的 MicTapDSP 回调互等死锁
     HDSP dsp = BASS_ChannelSetDSP(currentStream, MicTapDSP, NULL, 0);
     EnterCriticalSection(&g_micTapCs);
     g_micTapDsp = dsp;
     LeaveCriticalSection(&g_micTapCs);
-    BASS_ChannelSetAttribute(s, BASS_ATTRIB_VOL, currentVolume);
-    BASS_ChannelPlay(s, FALSE);
 }
 static void MicOutPauseTap(bool pause)
 {
     EnterCriticalSection(&g_micTapCs);
-    HSTREAM s = g_micTapStream;
+    std::vector<HSTREAM> streams;
+    for (auto& t : g_micTaps) if (t.stream) streams.push_back(t.stream);
     LeaveCriticalSection(&g_micTapCs);
-    if (!s) return;
-    if (pause) BASS_ChannelPause(s);
-    else       BASS_ChannelPlay(s, FALSE);
+    for (HSTREAM s : streams) {
+        if (pause) BASS_ChannelPause(s);
+        else       BASS_ChannelPlay(s, FALSE);
+    }
 }
 static void MicOutUpdateTapVolume()
 {
     EnterCriticalSection(&g_micTapCs);
-    HSTREAM s = g_micTapStream;
+    std::vector<HSTREAM> streams;
+    for (auto& t : g_micTaps) if (t.stream) streams.push_back(t.stream);
     LeaveCriticalSection(&g_micTapCs);
-    if (s) BASS_ChannelSetAttribute(s, BASS_ATTRIB_VOL, currentVolume);
+    for (HSTREAM s : streams)
+        BASS_ChannelSetAttribute(s, BASS_ATTRIB_VOL, currentVolume);
 }
 static void MicOutFlushTap(bool force)
 {
-    if (!g_micTapStream) return;
+    if (g_micTaps.empty()) return;
     DWORD now = GetTickCount();
     if (!force && now - g_micTapLastFlush < 250) return;   // coalesce seek-repeat storms
     g_micTapLastFlush = now;
@@ -1588,33 +1613,45 @@ static void MicOutApplySettings(bool justEnabled)
     bool wasPlaying = currentStream && BASS_ChannelIsActive(currentStream) == BASS_ACTIVE_PLAYING;
     double pos = wasPlaying ? GetPlayPos() : 0.0;
     int curIdx = g_currentIndex;
-    // Where does the master stream live right now? Mode 0 hosts it on the cable
-    // device, and BASS_Free() in MicOutReleaseDevice frees EVERYTHING on that
-    // device — a cable-hosted master MUST go through StopAudio() first, or
-    // currentStream is left dangling (zombie playback). Conversely, mode 0
-    // requires the master on the cable, so a speaker-hosted master must be
-    // rebuilt when switching into mode 0.
-    DWORD chDev = currentStream ? BASS_ChannelGetDevice(currentStream) : 0;
-    bool masterOnCable = currentStream && g_micOutDev > 0 && chDev == (DWORD)g_micOutDev;
+    // 母流驻留设备：主输出在勾选列表内 → 留在主输出；否则迁到第一个勾选设备。
+    // BASS_Free() 会释放设备上的所有流——母流若在被释放的设备上必须先 StopAudio 拆掉，
+    // 否则 currentStream 悬空（僵尸播放）。
+    MicOutStopTap();
+    int wantDev = -1;
+    if (g_micOutEnabled && !g_micTargets.empty()) {
+        wchar_t mainName[256] = L"";
+        BASS_DEVICEINFO di = {};
+        if (BASS_GetDeviceInfo(BASS_GetDevice(), &di) && di.name)
+            MultiByteToWideChar(CP_ACP, 0, di.name, -1, mainName, 256);
+        bool mainInList = false;
+        for (auto& t : g_micTargets)
+            if (mainName[0] && _wcsicmp(t.c_str(), mainName) == 0) mainInList = true;
+        if (!mainInList) wantDev = MicOutFindDeviceByName(g_micTargets[0].c_str());
+    }
+    DWORD curDev = currentStream ? BASS_ChannelGetDevice(currentStream) : 0;
     bool rebuild = currentStream &&
-        ((g_micOutMode == 0) ? !masterOnCable : masterOnCable);
+        ((wantDev > 0) ? ((DWORD)wantDev != curDev)
+                       : (curDev != 0 && MicOutIsInitedByUs((int)curDev)));
 
     if (!g_micOutEnabled) {
-        MicOutStopTap();
-        if (masterOnCable) StopAudio();   // free the cable-hosted master BEFORE the device dies
+        if (rebuild) StopAudio();         // 母流在被本模块释放的设备上，先拆掉
         MicOutReleaseDevice();
+        if (rebuild && curIdx >= 0 && curIdx < (int)g_playlist.size()) {
+            PlayIndex(curIdx);            // 迁回主输出
+            if (pos > 1.0) SeekToSeconds(pos);
+            if (!wasPlaying) PauseOnly(); // 保持暂停状态跨重建
+        }
         return;
     }
-    MicOutStopTap();
-    if (rebuild) StopAudio();             // master must move to the device the new mode needs
+    if (rebuild) StopAudio();             // 母流要换驻留设备
     MicOutReleaseDevice();
-    bool ok = MicOutEnsureDevice();
-    if (ok && rebuild && curIdx >= 0 && curIdx < (int)g_playlist.size()) {
-        PlayIndex(curIdx);                // rebuild the master in the new mode
+    bool ok = (wantDev > 0) ? MicOutEnsureDeviceByIndex(wantDev) : true;
+    if (rebuild && curIdx >= 0 && curIdx < (int)g_playlist.size()) {
+        PlayIndex(curIdx);                // 重建母流（驻留设备由 MicOutRouteBegin 决定）
         if (pos > 1.0) SeekToSeconds(pos);
         if (!wasPlaying) PauseOnly();     // keep a paused song paused across the rebuild
     }
-    if (ok && g_micOutMode == 1 && currentStream)
+    if (currentStream)
         MicOutMaybeAttachTap();
     if (!ok && justEnabled && g_hwnd) {
         if (MessageBox(g_hwnd,
@@ -1629,7 +1666,12 @@ static void MicOutApplySettings(bool justEnabled)
 static void MicOutStartupResolve()
 {
     if (!g_micOutEnabled) return;
-    if (!MicOutEnsureDevice()) MicOutHintOnce();
+    if (MicOutFindDevice() <= 0) MicOutHintOnce();
+    // 预初始化所有勾选设备（母流驻留目标 + 镜像目标），首次播放无需临时切换
+    for (auto& t : g_micTargets) {
+        int idx = MicOutFindDeviceByName(t.c_str());
+        if (idx > 0) MicOutEnsureDeviceByIndex(idx);
+    }
 }
 static void MicOutShutdown()
 {
@@ -2087,8 +2129,12 @@ void SaveSettings()
     {
         wchar_t mb[8];
         swprintf_s(mb, L"%d", g_micOutEnabled ? 1 : 0); WritePrivateProfileString(L"MicOut", L"Enabled", mb, g_iniPath);
-        swprintf_s(mb, L"%d", g_micOutMode);            WritePrivateProfileString(L"MicOut", L"Mode", mb, g_iniPath);
-        WritePrivateProfileString(L"MicOut", L"Device", g_micOutDeviceName, g_iniPath);
+        // 勾选设备名列表（| 分隔）；Device 键兼容性保留 = 第一个目标
+        std::wstring micJoined;
+        for (auto& t : g_micTargets) { if (!micJoined.empty()) micJoined += L'|'; micJoined += t; }
+        WritePrivateProfileString(L"MicOut", L"Targets", micJoined.c_str(), g_iniPath);
+        WritePrivateProfileString(L"MicOut", L"Device",
+            g_micTargets.empty() ? L"" : g_micTargets[0].c_str(), g_iniPath);
     }
     swprintf_s(buf, L"%d", (int)g_pitchEnabled); WritePrivateProfileString(L"Pitch", L"Enabled", buf, g_iniPath);
     swprintf_s(buf, L"%.2f", g_pitchSemitones);  WritePrivateProfileString(L"Pitch", L"Semitones", buf, g_iniPath);
@@ -2180,11 +2226,28 @@ void LoadSettings()
     }
     g_rememberSession = GETI(L"UI", L"RememberSession", 1);
     if (g_rememberSession != 0) g_rememberSession = 1;   // legacy "remember seek position" folds into track mode
-    g_micOutEnabled = GETI(L"MicOut", L"Enabled", 0) != 0;
-    g_micOutMode = GETI(L"MicOut", L"Mode", 1);
-    if (g_micOutMode < 0 || g_micOutMode > 1) g_micOutMode = 1;
     GetPrivateProfileString(L"Output", L"Device", L"", g_outDeviceName, 256, g_iniPath);
-    GetPrivateProfileString(L"MicOut", L"Device", L"", g_micOutDeviceName, 256, g_iniPath);
+    g_micOutEnabled = GETI(L"MicOut", L"Enabled", 0) != 0;
+    g_micTargets.clear();
+    {
+        wchar_t targetsRaw[4096] = {};
+        GetPrivateProfileString(L"MicOut", L"Targets", L"", targetsRaw, _countof(targetsRaw), g_iniPath);
+        if (targetsRaw[0]) {
+            wchar_t* ctxM = nullptr;
+            for (wchar_t* tok = wcstok_s(targetsRaw, L"|", &ctxM); tok; tok = wcstok_s(nullptr, L"|", &ctxM))
+                if (tok[0]) g_micTargets.push_back(tok);
+        } else {
+            // 旧版迁移：Mode 0 = 仅虚拟声卡 → {VB线}；Mode 1 = 扬声器+虚拟声卡 → {VB线, 主输出}
+            int legacyMode = GETI(L"MicOut", L"Mode", 1);
+            wchar_t legacyDev[256] = {};
+            GetPrivateProfileString(L"MicOut", L"Device", L"", legacyDev, 256, g_iniPath);
+            if (legacyDev[0]) {
+                g_micTargets.push_back(legacyDev);
+                if (legacyMode == 1 && g_outDeviceName[0])
+                    g_micTargets.push_back(g_outDeviceName);
+            }
+        }
+    }
     LoadSoundHotkeys();
 #undef GETI
 #undef GETF
@@ -3228,7 +3291,7 @@ void PlayIndex(int idx)
         int uLen = WideCharToMultiByte(CP_UTF8, 0, g_playlist[idx].path, -1, NULL, 0, NULL, NULL);
         std::string url8(uLen, '\0');
         WideCharToMultiByte(CP_UTF8, 0, g_playlist[idx].path, -1, &url8[0], uLen, NULL, NULL);
-        int prevDev = MicOutRouteBegin();   // "only" mode: build on the virtual cable
+        int prevDev = MicOutRouteBegin();   // 主输出不在勾选列表：URL 母流建在第一个勾选设备上
         HSTREAM stream = BASS_StreamCreateURL(url8.c_str(), 0, BASS_SAMPLE_FLOAT, NULL, NULL);
         MicOutRouteEnd(prevDev);
         if (!stream) {
@@ -3247,7 +3310,7 @@ void PlayIndex(int idx)
         wcsncpy_s(g_radioStationName, dispName, _TRUNCATE);
         g_radioNowPlaying[0] = L'\0';
         BASS_ChannelSetAttribute(currentStream, BASS_ATTRIB_VOL, currentVolume);
-        MicOutMaybeAttachTap();   // "both" mode: mirror into the cable
+        MicOutMaybeAttachTap();   // 镜像母流到其余勾选设备
         MicOutArmDevFailSync();   // [中-2] mode 0: watch the cable-hosted master
         BASS_ChannelPlay(currentStream, FALSE);
         SetTimer(g_hwnd, IDT_PLAYBACK, 16, NULL);
@@ -3267,7 +3330,7 @@ void PlayIndex(int idx)
 
     g_lastDcaDec = nullptr;
     g_lastFlacDec = nullptr;
-    int prevDev = MicOutRouteBegin();   // "only" mode: decode + master on the virtual cable
+    int prevDev = MicOutRouteBegin();   // 主输出不在勾选列表：母流迁到第一个勾选设备
     bool dtsFailed = false;   // [中-4] DTS-WAV self-decode failed: no fallback to plain BASS (decodes DTS-in-WAV as noise)
     if (IsDtsWav(g_playlist[idx].path)) {
         dec = CreateDtsStream(g_playlist[idx].path);
@@ -3330,7 +3393,7 @@ void PlayIndex(int idx)
     BASS_ChannelSetAttribute(currentStream, BASS_ATTRIB_VOL, currentVolume);
     BASS_ChannelSetSync(currentStream, BASS_SYNC_END, 0, EndSyncProc, g_hwnd);
     ApplyPitch();
-    MicOutMaybeAttachTap();   // "both" mode: mirror the master into the cable
+    MicOutMaybeAttachTap();   // 镜像母流到其余勾选设备
     MicOutArmDevFailSync();   // [中-2] mode 0: watch the cable-hosted master
     if (g_hwnd) LayoutControls(g_hwnd);
     if (hTimeTot) {
@@ -7872,9 +7935,7 @@ static void SmtcCleanup()
 #define ID_OPT_SESSION_TRACK  656
 #define ID_OPT_DROP_LOADDIR   658
 #define ID_OPT_MICOUT_ENABLE   661
-#define ID_OPT_MICOUT_ONLY     662
-#define ID_OPT_MICOUT_BOTH     663
-#define ID_OPT_MICOUT_COMBO    664
+#define ID_OPT_MICDEV_BASE     662   // 662..667 = 接收设备复选框（最多 6 个）
 #define ID_OPT_MICOUT_STATUS   665
 
 static HWND s_optPanels[4] = {};
@@ -8018,6 +8079,20 @@ static void OptSwitchPage(int page)
     for (int i = 0; i < 4; i++)
         if (s_optPanels[i]) ShowWindow(s_optPanels[i], i == page ? SW_SHOW : SW_HIDE);
     s_optPage = page;
+}
+
+static HFONT s_optHintFont = NULL;   // 设置页说明文字的小字号字体（进程内一次性创建）
+
+// [新] 多扬声器传输开关联动：未开启时勾选设备列表禁用（灰色），开启后可交互
+static void OptMicAreaEnable(HWND hwnd)
+{
+    (void)hwnd;
+    if (!s_optPanels[2]) return;
+    bool on = (SendMessage(GetDlgItem(s_optPanels[2], ID_OPT_MICOUT_ENABLE), BM_GETCHECK, 0, 0) == BST_CHECKED);
+    for (int i = 0; i < 6; i++) {
+        HWND h = GetDlgItem(s_optPanels[2], ID_OPT_MICDEV_BASE + i);
+        if (h) EnableWindow(h, on ? TRUE : FALSE);
+    }
 }
 
 static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -8190,7 +8265,7 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             HWND p = mkPanel(false);
             s_optPanels[2] = p;
             int w = PNL_W - 4;
-            grp(p, 0, 0, w, 130, L"音频输出");
+            grp(p, 0, 0, w, 168, L"音频输出");
             lbl(p, 10, 20, w - 20, 16, L"输出设备:");
             HWND hCombo = CreateWindow(L"COMBOBOX", L"",
                 WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_HASSTRINGS,
@@ -8214,51 +8289,57 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             if (selIdx < 0) selIdx = (curIdx >= 0 ? curIdx : 0);
             if (devCount > 0) SendMessage(hCombo, CB_SETCURSEL, selIdx, 0);
-            btn(p, 10, 68, w - 20, 26, ID_OPT_DEVICE_RESET, L"重置声卡驱动混音器");
+            btn(p, 10, 66, w - 20, 26, ID_OPT_DEVICE_RESET, L"重置声卡驱动混音器");
 
-            chk(p, 10, 102, w - 20, 20, ID_OPT_REMEMBER_VOL, L"记住音量", g_rememberVolume);
+            chk(p, 10, 98, w - 20, 20, ID_OPT_REMEMBER_VOL, L"记住音量", g_rememberVolume);
 
             // Sound info
-            lbl(p, 10, 128, w - 20, 16, L"声音详情:");
+            lbl(p, 10, 124, w - 20, 16, L"声音详情:");
             wchar_t detail[128];
             DWORD bassVer = BASS_GetVersion();
             swprintf_s(detail, L"BASS v%d.%d.%d  |  缓冲: 3000 ms",
                 HIBYTE(HIWORD(bassVer)), LOBYTE(HIWORD(bassVer)), HIBYTE(LOWORD(bassVer)));
-            lbl(p, 10, 144, w - 20, 16, detail);
+            lbl(p, 10, 142, w - 20, 16, detail);
 
-            // Microphone output (soundboard → virtual cable)
-            grp(p, 0, 170, w, 196, L"麦克风输出（虚拟声卡）");
-            chk(p, 10, 188, w - 20, 20, ID_OPT_MICOUT_ENABLE, L"启用麦克风输出（把声音送入虚拟声卡）", g_micOutEnabled);
-            { HWND h = rad(p, 10, 212, w - 20, 20, ID_OPT_MICOUT_ONLY,
-                L"仅输出到虚拟声卡（本机扬声器静音）", g_micOutMode == 0);
-              SetWindowLongPtr(h, GWL_STYLE, GetWindowLongPtr(h, GWL_STYLE) | WS_GROUP); }
-            rad(p, 10, 232, w - 20, 20, ID_OPT_MICOUT_BOTH,
-                L"扬声器和虚拟声卡同时输出", g_micOutMode == 1);
-            lbl(p, 10, 260, 76, 16, L"输出设备:");
+            // ── 多扬声器传输声音（勾选式多设备输出，原“麦克风输出”重构）──
+            grp(p, 0, 178, w, 318, L"多扬声器传输声音");
+            chk(p, 10, 196, w - 20, 20, ID_OPT_MICOUT_ENABLE,
+                L"开启多扬声器传输声音（可同时向多个设备输出）", g_micOutEnabled);
+            if (!s_optHintFont)
+                s_optHintFont = CreateFont(-11, 0, 0, 0, FW_NORMAL, 0, 0, 0,
+                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
             {
-                HWND hMicCombo = CreateWindow(L"COMBOBOX", L"",
-                    WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_HASSTRINGS,
-                    88, 256, w - 98, 200, p, (HMENU)ID_OPT_MICOUT_COMBO, hInst, NULL);
-                SendMessage(hMicCombo, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
-                BASS_DEVICEINFO mdi; int msel = -1, mcnt = 0;
-                for (int d = 1; BASS_GetDeviceInfo(d, &mdi); d++) {
-                    if (!(mdi.flags & BASS_DEVICE_ENABLED)) continue;
-                    wchar_t wn[256];
-                    MultiByteToWideChar(CP_ACP, 0, mdi.name, -1, wn, 256);
-                    int ix = (int)SendMessage(hMicCombo, CB_ADDSTRING, 0, (LPARAM)wn);
-                    SendMessage(hMicCombo, CB_SETITEMDATA, ix, (LPARAM)d);
-                    if (g_micOutDeviceName[0]) { if (_wcsicmp(wn, g_micOutDeviceName) == 0) msel = mcnt; }
-                    else if (MicOutNameMatches(mdi.name)) msel = mcnt;
-                    mcnt++;
-                }
-                if (msel >= 0) SendMessage(hMicCombo, CB_SETCURSEL, msel, 0);
+                HWND hHint = CreateWindow(L"STATIC",
+                    L"用法：在下方勾选要接收声音的输出设备（打勾可多选，含 VB 线和物理扬声器）。\r\n"
+                    L"游戏或语音软件里，把使用的麦克风设为 CABLE Output（VB-Audio Virtual Cable）。\r\n"
+                    L"并在系统中对物理麦克风开启“监听”，监听目标选 CABLE Input（VB-Audio Virtual Cable）。\r\n"
+                    L"未检测到虚拟声卡时，请到 vb-audio.com/Cable 免费下载安装 VB-CABLE。",
+                    WS_CHILD | WS_VISIBLE | SS_LEFT, 10, 224, w - 20, 76, p, (HMENU)IDC_STATIC, hInst, NULL);
+                SendMessage(hHint, WM_SETFONT, (WPARAM)s_optHintFont, TRUE);
             }
+            lbl(p, 10, 308, w - 20, 16, L"接收声音的输出设备（打勾多选）：");
             {
+                int micY = 330;
+                int micCount = 0;
+                for (int d = 1; BASS_GetDeviceInfo(d, &di) && micCount < 6; d++) {
+                    if (!(di.flags & BASS_DEVICE_ENABLED)) continue;
+                    wchar_t wname[256];
+                    if (!MultiByteToWideChar(CP_ACP, 0, di.name, -1, wname, 256)) continue;
+                    bool on = false;
+                    for (auto& t : g_micTargets)
+                        if (_wcsicmp(t.c_str(), wname) == 0) { on = true; break; }
+                    HWND hCb = CreateWindow(L"BUTTON", wname,
+                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                        18, micY, w - 36, 18, p, (HMENU)(UINT_PTR)(ID_OPT_MICDEV_BASE + micCount), hInst, NULL);
+                    SendMessage(hCb, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
+                    SendMessage(hCb, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+                    micY += 20;
+                    micCount++;
+                }
                 wchar_t mstat[320];
-                int md = g_micOutEnabled ? MicOutFindDevice() : -1;
-                if (!g_micOutEnabled)
-                    swprintf_s(mstat, L"当前未启用。");
-                else if (md >= 0) {
+                int md = MicOutFindDevice();
+                if (md > 0) {
                     BASS_DEVICEINFO mdi = {};
                     BASS_GetDeviceInfo(md, &mdi);
                     wchar_t mn[256] = L"?";
@@ -8267,10 +8348,9 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 } else
                     swprintf_s(mstat, L"⚠ 未检测到虚拟声卡（VB-CABLE）");
                 HWND hMicStat = CreateWindow(L"STATIC", mstat, WS_CHILD|WS_VISIBLE|SS_LEFT,
-                    10, 284, w - 20, 18, p, (HMENU)ID_OPT_MICOUT_STATUS, hInst, NULL);
+                    10, 452, w - 20, 18, p, (HMENU)ID_OPT_MICOUT_STATUS, hInst, NULL);
                 SendMessage(hMicStat, WM_SETFONT, (WPARAM)g_fontUI, TRUE);
             }
-            lbl(p, 10, 308, w - 16, 36, L"语音软件里把输入设备选为 “CABLE Output”:\r\n没装? 到 vb-audio.com/Cable 免费下载。");
         }
 
 
@@ -8313,6 +8393,7 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         // Initialize page-0 scrollbar state (its WM_SHOWWINDOW fired before children existed)
         SendMessage(s_optPanels[0], WM_SHOWWINDOW, TRUE, 0);
+        OptMicAreaEnable(hwnd);   // [新] 初始联动状态（默认关闭 → 勾选列表禁用）
 
         break;
     }
@@ -8341,6 +8422,10 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 int sel = (int)SendMessage(GetDlgItem(hwnd, ID_OPT_NAVLIST), LB_GETCURSEL, 0, 0);
                 if (sel >= 0 && sel < 4) OptSwitchPage(sel);
             }
+            break;
+
+        case ID_OPT_MICOUT_ENABLE:
+            OptMicAreaEnable(hwnd);   // [新] 开关联动：设备勾选列表启用/禁用
             break;
 
         case ID_OPT_FILEASSOC: {
@@ -8464,18 +8549,16 @@ static LRESULT CALLBACK OptionsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             }
             // Remember session
             g_rememberSession = (SendMessage(GetDlgItem(s_optPanels[0], ID_OPT_SESSION_TRACK), BM_GETCHECK,0,0)==BST_CHECKED) ? 1 : 0;
-            // Microphone output
+            // 多扬声器传输声音（勾选式多设备）
             g_micOutEnabled = (SendMessage(GetDlgItem(s_optPanels[2], ID_OPT_MICOUT_ENABLE), BM_GETCHECK,0,0)==BST_CHECKED);
-            g_micOutMode = (SendMessage(GetDlgItem(s_optPanels[2], ID_OPT_MICOUT_BOTH), BM_GETCHECK,0,0)==BST_CHECKED) ? 1 : 0;
-            {
-                HWND hMicC = GetDlgItem(s_optPanels[2], ID_OPT_MICOUT_COMBO);
-                int msel = (int)SendMessage(hMicC, CB_GETCURSEL, 0, 0);
-                if (msel != CB_ERR) {
+            g_micTargets.clear();
+            for (int i = 0; i < 6; i++) {
+                HWND hCb = GetDlgItem(s_optPanels[2], ID_OPT_MICDEV_BASE + i);
+                if (hCb && SendMessage(hCb, BM_GETCHECK, 0, 0) == BST_CHECKED) {
                     wchar_t mn[256] = L"";
-                    SendMessage(hMicC, CB_GETLBTEXT, msel, (LPARAM)mn);
-                    wcsncpy_s(g_micOutDeviceName, mn, _TRUNCATE);
-                } else
-                    g_micOutDeviceName[0] = L'\0';
+                    GetWindowText(hCb, mn, 256);
+                    if (mn[0]) g_micTargets.push_back(mn);
+                }
             }
             // Device page
             if (s_optPanels[2])
@@ -11477,7 +11560,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
     AppendMenu(hView, MF_STRING, IDM_VIEW_MODERN,   L"现代风格");
     AppendMenu(hView, MF_STRING, IDM_VIEW_COLUMNS,  L"列视图");
 
-    AppendMenu(hOpts, MF_STRING, IDM_OPTIONS, L"选项...");
+    AppendMenu(hOpts, MF_STRING, IDM_OPTIONS, L"设置...");
 
     // Library menu (Favorites + cascading Playlists submenu)
     HMENU hLib = CreatePopupMenu();
@@ -11499,7 +11582,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
     AppendMenu(hMenu, MF_POPUP, (UINT_PTR)hPlay, L"播放(&P)");
     AppendMenu(hMenu, MF_POPUP, (UINT_PTR)hView, L"查看(&V)");
     AppendMenu(hMenu, MF_POPUP, (UINT_PTR)hLib,  L"资料库(&L)");
-    AppendMenu(hMenu, MF_POPUP, (UINT_PTR)hOpts, L"选项(&O)");
+    AppendMenu(hMenu, MF_POPUP, (UINT_PTR)hOpts, L"设置(&S)");
     SetMenu(hwnd, hMenu);
 
     // Now that the menu exists, apply persisted checkmarks
