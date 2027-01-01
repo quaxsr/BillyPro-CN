@@ -11460,27 +11460,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 // ============================================================
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int nCmdShow)
 {
-    // UAC 提权：如果非管理员，以管理员权限重启当前进程
-    if (!IsUserAnAdmin()) {
-        wchar_t exePath[MAX_PATH];
-        GetModuleFileName(NULL, exePath, MAX_PATH);
-        SHELLEXECUTEINFO sei = { sizeof(sei) };
-        sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_DDEWAIT;   // 同步等提权实例拉起
-        sei.lpVerb = L"runas";
-        sei.lpParameters = (cmdLine && *cmdLine) ? cmdLine : NULL;   // [UAC] 转发命令行(双击文件的路径),否则提权后的新实例拿不到文件
-        sei.lpFile = exePath;
-        sei.hwnd = NULL;
-        sei.nShow = SW_NORMAL;
-        if (!ShellExecuteEx(&sei)) {
-            DWORD err = GetLastError();
-            if (err != ERROR_CANCELLED) {
-                // 用户拒绝提权，正常退出
-                return 0;
-            }
-        }
-        // 提权启动成功，当前进程退出
-        return 0;
-    }
+    // 不再强制管理员（AsInvoker，与其他播放器一致）：拖放/双击/热键均无需提权；
+    // 若手动右键“以管理员身份运行”，WM_CREATE 里的消息过滤放行仍会保证拖放可用
 
     // Load multi-instance preference from INI before the mutex check
     // Must use the same path as GetIniPath() — %APPDATA%\BillyPro\BillyPro.ini
